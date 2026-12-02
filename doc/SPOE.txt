@@ -233,6 +233,16 @@ max-frame-size <number>
   It must be in the range [256, tune.bufsize-4] (4 bytes are reserved for the
   frame length). By default, it is set to (tune.bufsize-4).
 
+  When "tune.bufsize.large" is set, it may go up to (tune.bufsize.large-4).
+  NOTIFY frames are then encoded in large buffers, so that a message argument
+  such as "req.body" is not truncated to fit in a regular buffer. If no large
+  buffer can be allocated, a regular one is used and the arguments that don't
+  fit are truncated, as without this setting. Note that "req.body" only
+  contains the body available in the request buffer: to get bodies larger than
+  tune.bufsize, the body must also be waited for in a large buffer, using
+  "http-request wait-for-body ... use-large-buffer". The agent's own
+  max-frame-size, announced in its AGENT-HELLO frame, must be large enough too.
+
 max-waiting-frames <number>  [DEPRECATED]
   Set the maximum number of frames waiting for an acknowledgement on the same
   connection. This value is only used when the pipelinied or asynchronous

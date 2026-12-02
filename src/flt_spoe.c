@@ -251,7 +251,7 @@ DECLARE_STATIC_TYPED_POOL(pool_head_spoe_appctx, "spoe_appctx", struct spoe_appc
 
 struct flt_ops spoe_ops;
 
-static int  spoe_acquire_buffer(struct buffer *buf, struct buffer_wait *buffer_wait);
+static int  spoe_acquire_buffer(struct buffer *buf, struct buffer_wait *buffer_wait, int large);
 static void spoe_release_buffer(struct buffer *buf, struct buffer_wait *buffer_wait);
 static struct appctx *spoe_create_appctx(struct spoe_context *ctx);
 
@@ -509,7 +509,7 @@ static int spoe_handle_receiving_frame_appctx(struct appctx *appctx)
 		goto end;
 	}
 
-	if (!spoe_acquire_buffer(&spoe_ctx->buffer, &spoe_ctx->buffer_wait))
+	if (!spoe_acquire_buffer(&spoe_ctx->buffer, &spoe_ctx->buffer_wait, 0))
 		goto end;
 
 	if (b_data(&appctx->inbuf) > spoe_appctx->agent->max_frame_size) {
@@ -709,7 +709,10 @@ static int spoe_encode_messages(struct stream *s, struct spoe_context *ctx,
 	char   *p, *start, *end;
 
 	p   = b_head(&ctx->buffer);
-	end =  p + agent->max_frame_size - SPOP_FRAME_HDR_SIZE;
+	/* The buffer may be smaller than max-frame-size if no large buffer
+	 * could be allocated: values that don't fit are then truncated, as
+	 * without large buffers. */
+	end =  p + MIN(agent->max_frame_size, b_size(&ctx->buffer) - 4) - SPOP_FRAME_HDR_SIZE;
 
 	/* Set Frame type */
 	*p++ = SPOP_FRM_T_HAPROXY_NOTIFY;
@@ -1069,7 +1072,8 @@ static int spoe_process_messages(struct stream *s, struct spoe_context *ctx,
 	if (ctx->state == SPOE_CTX_ST_ENCODING_MSGS) {
 		struct appctx *appctx;
 
-		if (!spoe_acquire_buffer(&ctx->buffer, &ctx->buffer_wait))
+		if (!spoe_acquire_buffer(&ctx->buffer, &ctx->buffer_wait,
+					 agent->max_frame_size > SPOP_MAX_FRAME_SIZE))
 			goto out;
 		ret = spoe_encode_messages(s, ctx, messages, dir, type);
 		if (ret < 0)
@@ -1186,12 +1190,17 @@ static int spoe_process_event(struct stream *s, struct spoe_context *ctx,
 /***************************************************************************
  * Functions that create/destroy SPOE contexts
  **************************************************************************/
-static int spoe_acquire_buffer(struct buffer *buf, struct buffer_wait *buffer_wait)
+/* Allocates <buf> if needed. With <large>, a large buffer is tried first, and a
+ * regular one is used if none is available. */
+static int spoe_acquire_buffer(struct buffer *buf, struct buffer_wait *buffer_wait, int large)
 {
 	if (buf->size)
 		return 1;
 
 	b_dequeue(buffer_wait);
+
+	if (large && b_alloc_large(buf))
+		return 1;
 
 	if (b_alloc(buf, DB_CHANNEL))
 		return 1;
@@ -1388,6 +1397,16 @@ static int spoe_check(struct proxy *px, struct flt_conf *fconf)
 			 " at %s:%d must use SPOP mode.\n",
 			 px->id, target->id, conf->agent->id,
 			 conf->agent->conf.file, conf->agent->conf.line);
+		return 1;
+	}
+
+	/* tune.bufsize.large may have been reset after the agent was parsed */
+	if (conf->agent->max_frame_size > SPOP_MAX_FRAME_SIZE &&
+	    conf->agent->max_frame_size > SPOP_MAX_LARGE_FRAME_SIZE) {
+		ha_alert("Proxy %s : 'max-frame-size' of SPOE agent '%s' declared at %s:%d"
+			 " is larger than %d, set tune.bufsize.large to use larger frames.\n",
+			 px->id, conf->agent->id, conf->agent->conf.file, conf->agent->conf.line,
+			 SPOP_MAX_FRAME_SIZE);
 		return 1;
 	}
 
@@ -1958,9 +1977,9 @@ static int cfg_parse_spoe_agent(const char *file, int linenum, char **args, int 
 			goto out;
 		curagent->max_frame_size = atol(args[1]);
 		if (curagent->max_frame_size < SPOP_MIN_FRAME_SIZE ||
-		    curagent->max_frame_size > SPOP_MAX_FRAME_SIZE) {
+		    curagent->max_frame_size > SPOP_MAX_LARGE_FRAME_SIZE) {
 			ha_alert("parsing [%s:%d] : '%s' expects a positive integer argument in the range [%d, %d].\n",
-				 file, linenum, args[0], SPOP_MIN_FRAME_SIZE, SPOP_MAX_FRAME_SIZE);
+				 file, linenum, args[0], SPOP_MIN_FRAME_SIZE, SPOP_MAX_LARGE_FRAME_SIZE);
 			err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
 		}

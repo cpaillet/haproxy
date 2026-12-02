@@ -3241,13 +3241,34 @@ static size_t spop_strm_send_notify(struct spop_strm *spop_strm, struct buffer *
 	struct buffer *mbuf;
 	char *p, *end;
 	size_t sz;
+	/* frame length, type, flags, stream-id and frame-id varints, payload */
+	size_t needed = 4 + 1 + 4 + 5 + 5 + (count - 1);
 	int ret = 0;
 
 	TRACE_ENTER(SPOP_EV_TX_FRAME|SPOP_EV_TX_NOTIFY, spop_conn->conn, spop_strm);
 
 	mbuf = br_tail(spop_conn->mbuf);
   retry:
-	if (!spop_get_buf(spop_conn, mbuf)) {
+	if (needed > global.tune.bufsize) {
+		/* The frame can only fit in an empty large buffer: the agent's
+		 * max-frame-size is above tune.bufsize-4.
+		 */
+		if (needed > global.tune.bufsize_large)
+			goto too_big;
+		if (b_data(mbuf)) {
+			mbuf = br_tail_add(spop_conn->mbuf);
+			if (!mbuf)
+				goto mbuf_full;
+		}
+		if (b_size(mbuf) && !b_is_large(mbuf))
+			spop_release_buf(spop_conn, mbuf);
+		if (!b_alloc_large(mbuf)) {
+			TRACE_ERROR("failed to allocate a large mbuf", SPOP_EV_TX_FRAME|SPOP_EV_TX_NOTIFY|SPOP_EV_SPOP_STRM_ERR, spop_conn->conn, spop_strm);
+			spop_strm_error(spop_strm, SPOP_ERR_RES);
+			goto fail;
+		}
+	}
+	else if (!spop_get_buf(spop_conn, mbuf)) {
 		spop_conn->flags |= SPOP_CF_MUX_MALLOC;
 		spop_strm->flags |= SPOP_SF_BLK_MROOM;
 		TRACE_STATE("waiting for fconn mbuf ring allocation", SPOP_EV_TX_FRAME|SPOP_EV_TX_NOTIFY|SPOP_EV_SPOP_STRM_BLK, spop_conn->conn, spop_strm);
@@ -3257,7 +3278,8 @@ static size_t spop_strm_send_notify(struct spop_strm *spop_strm, struct buffer *
 
 	while (1) {
 		outbuf = b_make(b_tail(mbuf), b_contig_space(mbuf), 0, 0);
-		if (outbuf.size >= 11 || !b_space_wraps(mbuf))
+		/* the trash is too small to realign a large buffer */
+		if (outbuf.size >= 11 || !b_space_wraps(mbuf) || b_is_large(mbuf))
 			break;
 	  realign_again:
 		b_slow_realign(mbuf, trash.area, b_data(mbuf));
@@ -3307,6 +3329,7 @@ static size_t spop_strm_send_notify(struct spop_strm *spop_strm, struct buffer *
 
 	if ((mbuf = br_tail_add(spop_conn->mbuf)) != NULL)
 		goto retry;
+  mbuf_full:
 	spop_conn->flags |= SPOP_CF_MUX_MFULL;
 	spop_strm->flags |= SPOP_SF_BLK_MROOM;
 	TRACE_STATE("mbuf ring full", SPOP_EV_TX_FRAME|SPOP_EV_TX_NOTIFY|SPOP_EV_SPOP_STRM_BLK, spop_conn->conn, spop_strm);

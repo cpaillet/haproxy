@@ -38,6 +38,10 @@
  * together in a buffer */
 #define SPOP_MAX_FRAME_SIZE     global.tune.bufsize - 4
 
+/* Largest frame an agent may be configured for. Above SPOP_MAX_FRAME_SIZE,
+ * NOTIFY frames are encoded in large buffers (tune.bufsize.large). */
+#define SPOP_MAX_LARGE_FRAME_SIZE (MAX(global.tune.bufsize, global.tune.bufsize_large) - 4)
+
 /* The minimum size for a frame */
 #define SPOP_MIN_FRAME_SIZE     256
 
